@@ -63,6 +63,8 @@ from src.infrastructure.observability.call_metrics import (
     CallMetricStatus,
 )
 from src.infrastructure.observability.call_reply_timing import CallReplyTiming, reply_timing_scope
+from src.infrastructure.observability.reply_metrics import record_duration
+from src.infrastructure.observability.stage_timing import stage_timing
 from src.infrastructure.persistence.call_sessions.repository import CallSessionRecord, CallSessionRepository
 from src.utils.logger import get_logger
 from src.utils.owned_operation import complete_owned
@@ -321,6 +323,7 @@ class CallStage:
         self._plans: deque[_QueuedPlan] = deque()
         self._request_tokens: set[d.CancellationToken] = set()
         self._reply_timings: dict[str, CallReplyTiming] = {}
+        self._latency_v2_seen = set()
         self._latency_invalidated: set[str] = set()
         self._handle_tasks: set[asyncio.Task[Any]] = set()
         self._execution_tokens: set[d.CancellationToken] = set()
@@ -553,12 +556,28 @@ class CallStage:
     def playback_final(self, response_id: str, stream_id: int) -> None:
         self._playback.mark_final_sent(response_id, stream_id)
 
+    def _record_latency_v2(self, turn_seq, phase, start, end=None, status="success"):
+        if turn_seq is None or (turn_seq, phase) in self._latency_v2_seen:
+            return
+        self._latency_v2_seen.add((turn_seq, phase))
+        record_duration(
+            f"call:{self.call_id}:{turn_seq}",
+            f"call.v2.{phase}",
+            start,
+            self._monotonic() if end is None else end,
+            status=status,
+        )
+
     def audio_acknowledged(self, response_id: str) -> None:
         response = self._responses.get(response_id)
         if response is not None:
             timing = self._reply_timings.get(response.request_id)
             if timing is not None:
                 timing.acknowledged(response_id)
+            turn = self._turns.get(response.turn_seq)
+            if turn is not None and turn.speech_ended_at is not None:
+                self._record_latency_v2(response.turn_seq, "ack", turn.speech_ended_at)
+                self._record_latency_v2(response.turn_seq, "terminal", self._monotonic())
 
     def audio_sent(self, response_id: str) -> None:
         """接纳非空 PCM 的网络发送成功通知，按正式轮次记录一次首音频耗时。"""
@@ -768,15 +787,30 @@ class CallStage:
         return await asyncio.shield(self._lifetime.termination)
 
     async def _terminate_owned(self) -> StageTerminationResult:
+        with stage_timing(self.interaction_id, "stage.termination.total", stage_kind="call") as timing:
+            result = await self._terminate_measured()
+            timing.update(
+                status="error" if result.finalization_error or result.cleanup_error else "success",
+                finalization_error=result.finalization_error,
+                cleanup_error=result.cleanup_error,
+                resources_released=result.resources_released,
+            )
+            return result
+
+    async def _terminate_measured(self) -> StageTerminationResult:
         error = None
         # _interrupt 已阻断旧输出；先交付 playback.stop，再发布唯一业务终态。
         stops = [t for t in self._tasks if t.get_name() == "call-playback-stop" and not t.done()]
-        if stops:
-            await asyncio.gather(*stops, return_exceptions=True)
+        with stage_timing(self.interaction_id, "stage.termination.stop_tasks", stage_kind="call", phase="playback"):
+            if stops:
+                await asyncio.gather(*stops, return_exceptions=True)
         self._lifetime.interaction_ended = True
         await self._send_terminal_best_effort(self._terminal)
         try:
-            await self._lifetime.stop_initialization()
+            with stage_timing(
+                self.interaction_id, "stage.termination.stop_tasks", stage_kind="call", phase="initialization"
+            ):
+                await self._lifetime.stop_initialization()
             async with self._lifecycle_lock:
                 if self._terminal.kind == "FAILED":
                     await self._transition(CallState.FAILED, end_reason=self._terminal.end_reason, publish=False)
@@ -831,6 +865,10 @@ class CallStage:
             )
         return self._item_turns[item_id]
 
+    def _record_endpointing(self, turn_seq, estimated_end_ns):
+        if estimated_end_ns is not None:
+            self._record_latency_v2(turn_seq, "endpointing", estimated_end_ns / 1e9)
+
     async def _on_omni_event(self, event):
         if self.termination_requested:
             return
@@ -847,6 +885,7 @@ class CallStage:
         elif isinstance(event, SpeechStopped):
             seq = self._turn_for_item(event.item_id)
             self._turns[seq].speech_ended_at = self._monotonic()
+            self._record_endpointing(seq, event.estimated_end_ns)
             self._turns[seq].speech_ended_timestamp = (
                 self._now().astimezone(timezone.utc).isoformat(timespec="milliseconds")
             )
@@ -926,6 +965,7 @@ class CallStage:
         if event.response_id in self._cancelled_replies or key in self._segment_keys:
             return
         seq, _ = self._model_replies[event.response_id]
+        self._record_latency_v2(seq, "generation", self._model_started_at[event.response_id])
         call_latency(
             "reply.segment_ready",
             self.call_id,
@@ -1170,6 +1210,7 @@ class CallStage:
             speech_ended_at=turn.speech_ended_at if turn else None,
             speech_end_basis="provider_speech_stopped_received",
             generation_started_at=self._model_started_at[stimulus.response_id],
+            v2_sink=lambda phase, start, end: self._record_latency_v2(turn_seq, phase, start, end),
             response_id=stimulus.response_id,
             segment_index=stimulus.segment_index,
             sink=getattr(self._call_metrics, "record_reply_span", None),
@@ -1186,6 +1227,8 @@ class CallStage:
             timing.finish(outcome)
 
     def _interrupt_reply_timings(self):
+        for seq in self._turns:
+            self._record_latency_v2(seq, "terminal", self._monotonic(), status="incomplete")
         for timing in self._reply_timings.values():
             timing.finish("interrupted")
 
@@ -1651,16 +1694,20 @@ class CallStage:
 
     async def _finish(self, outcome: CallOutcome, reason: CallEndReason) -> CallFinalSnapshot:  # noqa: C901
         try:
-            try:
-                await self._drain_facts()
-            except Exception:
-                # The accepted input ledger still supplies ending facts. Report
-                # the write failure after settlement instead of skipping it.
-                get_logger(__name__).warning("Call fact write failed before ending call=%s", self.call_id)
-            # Admission is already closed (ENDING/DECLINED). Drain any owned
-            # maintenance write before freezing the final progress boundary.
-            if self._realize_task is not None and self._realize_task is not asyncio.current_task():
-                await asyncio.gather(self._realize_task, return_exceptions=True)
+            with stage_timing(
+                self.interaction_id, "stage.termination.stop_tasks", stage_kind="call", phase="inflight"
+            ) as timing:
+                try:
+                    await self._drain_facts()
+                except Exception:
+                    # The accepted input ledger still supplies ending facts. Report
+                    # the write failure after settlement instead of skipping it.
+                    timing["status"] = "error"
+                    get_logger(__name__).warning("Call fact write failed before ending call=%s", self.call_id)
+                # Admission is already closed (ENDING/DECLINED). Drain any owned
+                # maintenance write before freezing the final progress boundary.
+                if self._realize_task is not None and self._realize_task is not asyncio.current_task():
+                    await asyncio.gather(self._realize_task, return_exceptions=True)
             ended = self._terminal.ended_at
             duration = self._terminal.active_duration_ms
             terminal_facts = {"ended_at": ended, "active_duration_ms": duration}
@@ -1867,15 +1914,25 @@ class CallStage:
             raise self._fact_error
 
     async def _cleanup(self, *, close_context: bool = True) -> BaseException | None:
+        with stage_timing(
+            self.interaction_id, "stage.termination.cleanup", stage_kind="call", close_context=close_context
+        ) as timing:
+            error = await self._cleanup_measured(close_context=close_context)
+            if error is not None:
+                timing.update(status="error", error_type=type(error).__name__)
+            return error
+
+    async def _cleanup_measured(self, *, close_context: bool) -> BaseException | None:
         if self._retention_changed is not None:
             self._report_retention(None)
         self._plans.clear()
-        current = asyncio.current_task()
-        pending = tuple(task for task in self._tasks if task is not current and not task.done())
-        for task in pending:
-            self._cancel_task(task)
-        if pending:
-            await asyncio.gather(*pending, return_exceptions=True)
+        with stage_timing(self.interaction_id, "stage.termination.stop_tasks", stage_kind="call", phase="cleanup"):
+            current = asyncio.current_task()
+            pending = tuple(task for task in self._tasks if task is not current and not task.done())
+            for task in pending:
+                self._cancel_task(task)
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
         try:
             await self._drain_facts()
             cleanup_error = None

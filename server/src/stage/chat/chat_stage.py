@@ -33,10 +33,13 @@ from src.domain.stage.lifecycle import (
     StageTerminationOwner,
 )
 from src.domain.stage.transport import StageOutputSink
+from src.infrastructure.observability.reply_metrics import ChatReplyTiming, chat_reply_scope
+from src.infrastructure.observability.stage_timing import stage_timing
 from src.utils.logger import get_logger
 
 from .._config import _StageConfig
 from .._lifecycle import StageLifetime
+from ._maintenance import ThresholdMaintenance
 from ._models import _InputStatus, _PendingInput, _ReplyAttempt
 from ._sinks import StimulusInputSink, _AgentOutputSink, _NoOutputSink, _PlanSink, _TerminationPlanSink
 
@@ -125,6 +128,7 @@ class ChatStage:
         self._plans: deque[tuple[d.ActionPlan, d.CancellationToken]] = deque()
         self._execution: d.ExecutionContext | None = None
         self._realizing: asyncio.Task[None] | None = None
+        self._maintenance = ThresholdMaintenance(self)
         self._deadline: datetime | None = None
         self._schedule_revision = 0
         self._timer: asyncio.TimerHandle | None = None
@@ -572,6 +576,7 @@ class ChatStage:
         else:
             entry.prepared = report.preprocessed_input
             entry.ready_at = datetime.now(timezone.utc)
+            entry.ready_monotonic = time.monotonic()
             entry.status = _InputStatus.READY
         self._refresh_deadline()
 
@@ -604,6 +609,8 @@ class ChatStage:
             ):
                 continue
             attempt.interrupted = True
+            if attempt.timing is not None:
+                attempt.timing.finish("cancelled")
             attempt.request.cancellation.cancel(d.CancellationReason.SUPERSEDED)
             task.cancel()
             for sid in attempt.input_ids:
@@ -637,6 +644,10 @@ class ChatStage:
         for entry in entries:
             entry.status = _InputStatus.REPLYING
         self._reply = _ReplyAttempt(request, tuple(e.stimulus.stimulus_id for e in entries))
+        self._reply.timing = ChatReplyTiming(
+            request.request_id,
+            min((e.ready_monotonic for e in entries if e.ready_monotonic is not None), default=time.monotonic()),
+        )
         self._attempts[request.request_id] = self._reply
         self._scheduling = False
         self._launch_handle(request, self._on_reply_finished)
@@ -664,6 +675,12 @@ class ChatStage:
         if attempt.remaining_plans or attempt.report is None:
             return
         self._attempts.pop(attempt.request.request_id, None)
+        if attempt.timing is not None:
+            attempt.timing.finish(
+                "cancelled"
+                if attempt.interrupted
+                else "error" if attempt.report.request_status is d.HandlingRequestStatus.FAILED else "incomplete"
+            )
         if attempt.interrupted or attempt.report.request_status is not d.HandlingRequestStatus.COMPLETED:
             return
 
@@ -703,7 +720,9 @@ class ChatStage:
                 self._send_control(
                     AgentPresentationChanged(interaction_id=self.interaction_id, state=AgentPresentationState.LISTENING)
                 )
-            report = await self._agent.handle_stimulus(request, sink, context=self.context)
+            attempt = self._attempts.get(request.request_id)
+            with chat_reply_scope(attempt.timing if attempt else None):
+                report = await self._agent.handle_stimulus(request, sink, context=self.context)
             pending_ids = tuple(item.stimulus_id for item in request.interaction.pending_stimuli)
             if (
                 report.request_id != request.request_id
@@ -740,18 +759,19 @@ class ChatStage:
     def _enqueue_plan(self, plan: d.ActionPlan, token: d.CancellationToken) -> None:
         if self._state is not StageState.ONLINE:
             raise d.SinkRejectedError("stage is offline", code=d.SinkRejectionCode.SINK_CLOSED)
-        if len(self._plans) >= self._config.max_plans:
+        if len(self._plans) + len(self._maintenance.pending) >= self._config.max_plans:
             raise d.SinkRejectedError("plan queue is full", code=d.SinkRejectionCode.BACKPRESSURE_TIMEOUT)
-        self._plans.append((plan, token))
         attempt = self._attempts.get(plan.origin_request_id)
         if attempt is not None:
             # StartThinking is handled by _PlanSink and never reaches this queue.
             # Keep this boundary even after every accepted plan has finished executing.
             attempt.has_committed_plan = True
             attempt.remaining_plans.add(plan.plan_id)
-        if self._realizing is None or self._realizing.done():
-            self._realizing = asyncio.create_task(self._realize_plans(), name="stage-realize")
-            self._realizing.add_done_callback(lambda _: self._resume_execution())
+        if self._maintenance.accepts(plan):
+            self._maintenance.enqueue(plan, token)
+        else:
+            self._plans.append((plan, token))
+            self._resume_execution()
 
     def _resume_execution(self) -> None:
         if self._plans and self._state is StageState.ONLINE and (self._realizing is None or self._realizing.done()):
@@ -957,6 +977,11 @@ class ChatStage:
         self._schedule_revision += 1
         self._clear_timer()
 
+    def _finish_reply_metrics(self):
+        for attempt in self._attempts.values():
+            if attempt.timing is not None:
+                attempt.timing.finish("cancelled")
+
     async def _stop_work(self) -> None:
         self._scheduling = False
         self._invalidate_deadline()
@@ -970,9 +995,10 @@ class ChatStage:
         for context in (*self._requests.values(), self._execution):
             if context is not None:
                 context.cancellation.cancel(d.CancellationReason.NO_LONGER_NEEDED)
+        maintenance_task = self._maintenance.cancel()
         tasks = [
             task
-            for task in (*self._handles.values(), self._realizing, self._login_reminder_dispatch)
+            for task in (*self._handles.values(), self._realizing, self._login_reminder_dispatch, maintenance_task)
             if task is not None and not task.done()
         ]
         for task in tasks:
@@ -985,6 +1011,7 @@ class ChatStage:
         self._handles.clear()
         self._thinking.clear()
         self._reply = None
+        self._finish_reply_metrics()
         self._attempts.clear()
         for entry in self._pending.values():
             if entry.status is _InputStatus.REPLYING:
@@ -992,27 +1019,56 @@ class ChatStage:
         self._pending = {sid: e for sid, e in self._pending.items() if e.status is _InputStatus.READY}
 
     async def _terminate(self, reason: StageEndReason) -> StageTerminationResult:
+        with stage_timing(
+            self.interaction_id, "stage.termination.total", stage_kind="chat", reason=reason.value
+        ) as timing:
+            result = await self._terminate_measured(reason)
+            timing.update(
+                status="error" if result.finalization_error or result.cleanup_error else "success",
+                finalization_error=result.finalization_error,
+                cleanup_error=result.cleanup_error,
+                resources_released=result.resources_released,
+            )
+            return result
+
+    async def _terminate_measured(self, reason: StageEndReason) -> StageTerminationResult:
         error = cleanup_error = None
         try:
-            await self._lifetime.stop_initialization()
-            await self._stop_work()
+            with stage_timing(self.interaction_id, "stage.termination.stop_tasks", stage_kind="chat"):
+                await self._lifetime.stop_initialization()
+                await self._stop_work()
             self._lifetime.interaction_ended = True
             if self._context is not None:
                 business_reason = {
                     StageEndReason.SWITCH: d.InteractionEndingReason.SWITCH_TO_CALL,
                     StageEndReason.SHUTDOWN: d.InteractionEndingReason.SHUTDOWN,
                 }.get(reason, d.InteractionEndingReason.USER_LEFT)
-                _, error = await asyncio.wait_for(
-                    self._run_termination_maintenance(business_reason), timeout=self._config.termination_timeout
-                )
+                with stage_timing(
+                    self.interaction_id,
+                    "stage.termination.maintenance",
+                    stage_kind="chat",
+                    timeout_seconds=self._config.termination_timeout,
+                ) as timing:
+                    _, error = await asyncio.wait_for(
+                        self._run_termination_maintenance(business_reason), timeout=self._config.termination_timeout
+                    )
+                    if error:
+                        timing.update(status="error", finalization_error=error)
         except Exception as failure:
+            self._logger.exception(
+                "Stage termination failed interaction=%s reason=%s timeout_seconds=%s",
+                self.interaction_id,
+                reason,
+                self._config.termination_timeout,
+            )
             error = (
                 "interaction ending timed out" if isinstance(failure, asyncio.TimeoutError) else type(failure).__name__
             )
         finally:
             try:
                 if self._context is not None:
-                    await self._context.close()
+                    with stage_timing(self.interaction_id, "stage.termination.close_context", stage_kind="chat"):
+                        await self._context.close()
             except Exception as failure:
                 cleanup_error = type(failure).__name__
             self._pending.clear()

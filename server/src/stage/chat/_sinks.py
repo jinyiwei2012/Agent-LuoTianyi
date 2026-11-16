@@ -89,11 +89,11 @@ class _TerminationPlanSink:
 
 
 class _NoOutputSink:
-    """结束维护禁止产生任何用户输出。"""
+    """后台及结束维护禁止产生任何用户输出。"""
 
     async def emit(self, output: d.AgentOutput) -> d.OutputReceipt:
         _ = output
-        raise d.SinkRejectedError("termination maintenance cannot emit output", code=d.SinkRejectionCode.SINK_CLOSED)
+        raise d.SinkRejectedError("maintenance cannot emit output", code=d.SinkRejectionCode.SINK_CLOSED)
 
 
 class _AgentOutputSink:
@@ -116,6 +116,11 @@ class _AgentOutputSink:
         if self.active is not None and self.active != identity:
             raise d.SinkRejectedError("previous message has no end", code=d.SinkRejectionCode.CONTENT_CONFLICT)
         self.stage._send(output)
+        if isinstance(output, d.TextFinalOutput):
+            plan = self.stage._executing_plan
+            attempt = self.stage._attempts.get(plan.origin_request_id) if plan is not None else None
+            if attempt is not None and attempt.timing is not None:
+                attempt.timing.delivery()
         self.active = None if isinstance(output, d.MessageEndOutput) else identity
         return d.OutputReceipt(
             execution_id=output.execution_id, sequence_no=output.sequence_no, status=d.OutputAcceptanceStatus.ACCEPTED

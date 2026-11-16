@@ -1,5 +1,24 @@
 {
     "is_debug": true,
+    "server": {
+        "debug_port": 24523,
+        "production_port": 15673
+    },
+    "call_transport": {
+        "enabled": true,
+        "realtime_speech": {
+            "enabled": true,
+            "api_key": "$QWEN_API_KEY",
+            "model": "qwen3.5-omni-plus-realtime",
+            "endpoint": "wss://dashscope.aliyuncs.com/api-ws/v1/realtime",
+            "max_sentence_silence": 500
+        }
+    },
+    "stage_manager": {
+        "stage": {
+            "termination_timeout": 90
+        }
+    },
     "llm_service": {
         "client_llm_timeout_seconds": 120,
         "prompt_manager": {
@@ -231,7 +250,7 @@
                 "characters": {
                     "luotianyi": {
                         "character_name": "洛天依",
-                        "resource_path": "res/sing_song/luotianyi"
+                        "resource_path": "data/singing/luotianyi"
                     }
                 }
             },
@@ -313,7 +332,7 @@
                     "llm_module": {
                         "llm": {
                             "name": "qwen3.5-plus",
-                            "enable_thinking": true
+                            "enable_thinking": false
                         },
                         "prompt_name": "user_profile_update_prompt"
                     }
@@ -357,8 +376,8 @@
             },
             "jargon_recognition": {
                 "song_entity_linker": {
-                    "songname_file": "res/knowledge/song_name_keywords.txt",
-                    "lyric_file": "res/knowledge/song_lyric_keywords.txt"
+                    "songname_file": "data/knowledge/song_name_keywords.txt",
+                    "lyric_file": "data/knowledge/song_lyric_keywords.txt"
                 }
             },
             "topic_extraction": {
@@ -375,7 +394,7 @@
             },
             "knowledge": {
                 "song_database": {
-                    "db_folder": "res/knowledge",
+                    "db_folder": "data/knowledge",
                     "db_file": "knowledge_db.db"
                 }
             },
@@ -449,7 +468,7 @@
                     "minute": 0
                 }
             },
-            "daily_run_probability": 0.1,
+            "daily_run_probability": 0.5,
             "amap": {
                 "api_key": "$AMAP_KEY",
                 "base_url": "https://restapi.amap.com/v3",
@@ -491,7 +510,7 @@
             },
             "decision": {
                 "enabled": true,
-                "persona_path": "res/agent/persona/luotianyi_persona.json",
+                "persona_path": "res/agent/persona/persona.json",
                 "max_poi_candidates": 5,
                 "constrained_rounds": 2,
                 "use_llm_environment_feedback": false,
@@ -553,7 +572,7 @@
                 }
             },
             "song_database": {
-                "db_folder": "res/knowledge",
+                "db_folder": "data/knowledge",
                 "db_file": "knowledge_db.db"
             },
             "crawler": {
@@ -598,6 +617,7 @@
             },
             "songlearner_dir": "src/world/learn_sing_songs/song_learner",
             "songlearner_resource_dir": "res/song_learner",
+            "prompt_file": "res/agent/prompts/song_segmentation_prompt.json",
             "qq_credential_file": "config/qq_music_credential.json",
             "qq_credential_refresh_before_seconds": 86400
         },

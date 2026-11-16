@@ -50,3 +50,6 @@ config/bili_cookie.txt
 
 # 本地 CI 检查报告（scripts/local_ci.py）
 .ci-results/
+
+#
+dist

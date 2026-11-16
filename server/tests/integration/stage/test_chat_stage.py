@@ -277,14 +277,19 @@ async def test_ending_fresh_token_and_rejection_after_termination():
 
 
 @pytest.mark.asyncio
-async def test_ending_timeout_releases_stage():
+async def test_ending_timeout_releases_stage(capture_project_log, caplog):
     async def handle(request, sink):
         await asyncio.Event().wait()
 
     stage, _, adapter, _, _ = await setup(RecordingAgent(handle), {"termination_timeout": 0.01})
+    capture_project_log(stage._logger.name)
     result = await stage.terminate(StageEndReason.IDLE_TIMEOUT)
     assert result.finalization_error == "interaction ending timed out"
     assert stage.state is StageState.TERMINATED and stage.context.closed
+    failure = next(record for record in caplog.records if "Stage termination failed" in record.getMessage())
+    assert failure.exc_info is not None
+    assert isinstance(failure.exc_info[1], asyncio.TimeoutError)
+    assert "timeout_seconds=0.01" in failure.getMessage()
     await adapter.detach_stage_binding(stage)
 
 
@@ -606,3 +611,87 @@ async def test_stage_construction_failure_closes_created_context():
             config={"max_stimuli": 0},
         )
     assert factory.created == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["success", "timeout", "maintenance_failure", "close_failure"])
+async def test_termination_durations_persist_with_outcome(tmp_path, monkeypatch, outcome):
+    from src.infrastructure.observability import ObservabilityService, stage_timing
+
+    service = ObservabilityService({"db_path": str(tmp_path / "metrics.sqlite3")})
+    monkeypatch.setattr(stage_timing, "get_observability_service", lambda: service)
+
+    async def handle(request, sink):
+        if outcome == "timeout":
+            await asyncio.Event().wait()
+        return await ending_plan(request, sink)
+
+    async def realize(value, context, sink):
+        return SimpleNamespace(status=d.ExecutionStatus.FAILED, error_code=d.ExecutionErrorCode.INTERNAL_ERROR)
+
+    agent = RecordingAgent(handle, realize if outcome == "maintenance_failure" else None)
+    stage, _, adapter, _, _ = await setup(agent, {"termination_timeout": 0.01})
+    if outcome == "close_failure":
+
+        async def fail_close():
+            raise RuntimeError("close failed")
+
+        monkeypatch.setattr(stage.context, "close", fail_close)
+    try:
+        result = await stage.terminate(StageEndReason.SHUTDOWN)
+        rows = service.get_recent_pipeline_spans(trace_id=f"stage:{stage.interaction_id}")
+        by_name = {row["span_name"].removeprefix("stage.termination."): row for row in rows}
+        assert set(by_name) == {"total", "stop_tasks", "maintenance", "close_context"}
+        assert by_name["total"]["status"] == ("success" if outcome == "success" else "error")
+        assert by_name["maintenance"]["status"] == (
+            "error" if outcome in ("timeout", "maintenance_failure") else "success"
+        )
+        assert by_name["close_context"]["status"] == ("error" if outcome == "close_failure" else "success")
+        assert by_name["total"]["duration_ms"] >= sum(
+            by_name[name]["duration_ms"] for name in ("stop_tasks", "maintenance", "close_context")
+        )
+        assert result.resources_released == (outcome != "close_failure")
+        assert await stage.terminate(StageEndReason.SHUTDOWN) is result
+        assert len(service.get_recent_pipeline_spans(trace_id=f"stage:{stage.interaction_id}")) == 4
+    finally:
+        await adapter.detach_stage_binding(stage)
+        service.close()
+
+
+@pytest.mark.asyncio
+async def test_termination_waits_background_cleanup_before_ending_and_context_close():
+    entered, cancelling, release = (asyncio.Event() for _ in range(3))
+    ending = []
+
+    async def handle(request, sink):
+        if isinstance(request.stimulus, d.InteractionEnding):
+            ending.append(True)
+            return await ending_plan(request, sink)
+        value = replace(
+            plan(request),
+            actions=(d.CognitiveMaintenance(action_id=str(uuid4()), reason=d.MaintenanceReason.COMPACTION_THRESHOLD),),
+        )
+        await sink.emit(value)
+        return report(request, plans=(value.plan_id,))
+
+    async def realize(value, context, sink):
+        if value.actions[0].reason is d.MaintenanceReason.COMPACTION_THRESHOLD:
+            try:
+                entered.set()
+                await asyncio.Event().wait()
+            finally:
+                assert context.cancellation.is_cancelled
+                cancelling.set()
+                await release.wait()
+        return SimpleNamespace(status=d.ExecutionStatus.COMPLETED, error_code=None)
+
+    stage, _, adapter, _, _ = await setup(RecordingAgent(handle, realize))
+    stage.stimulus_input_sink.submit(stimulus())
+    await asyncio.wait_for(entered.wait(), 1)
+    stop = asyncio.create_task(stage.terminate(StageEndReason.SHUTDOWN))
+    await asyncio.wait_for(cancelling.wait(), 1)
+    assert not stage.context.closed and not stop.done() and not ending
+    release.set()
+    result = await asyncio.wait_for(stop, 1)
+    assert result.resources_released and stage.context.closed and ending == [True]
+    await adapter.detach_stage_binding(stage)

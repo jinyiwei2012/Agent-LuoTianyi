@@ -14,6 +14,7 @@ from src.infrastructure.persistence.database.utils import (
     MAX_MESSAGE_TOKEN_TTL_SECONDS,
     MIN_MESSAGE_TOKEN_TTL_SECONDS,
 )
+from src.utils.server_paths import ServerPaths
 
 
 @dataclass
@@ -423,13 +424,13 @@ class RuntimeConfigValidator:
 
     def _validate_song_knowledge_resources(self, config: dict[str, Any]) -> list[ValidationItem]:
         linker_cfg = self._get(config, "agent_runtime.skills.jargon_recognition.song_entity_linker") or {}
-        songname_file = linker_cfg.get("songname_file") or "res/knowledge/song_name_keywords.txt"
+        songname_file = linker_cfg.get("songname_file") or "data/knowledge/song_name_keywords.txt"
         lyric_file = (
-            linker_cfg.get("lyric_file") or linker_cfg.get("lyrics_file") or "res/knowledge/song_lyric_keywords.txt"
+            linker_cfg.get("lyric_file") or linker_cfg.get("lyrics_file") or "data/knowledge/song_lyric_keywords.txt"
         )
 
         song_db_cfg = self._get(config, "agent_runtime.skills.knowledge.song_database") or {}
-        db_folder = song_db_cfg.get("db_folder") or "res/knowledge"
+        db_folder = song_db_cfg.get("db_folder") or "data/knowledge"
         db_file = song_db_cfg.get("db_file") or "knowledge_db.db"
         raw_db_file = Path(str(db_file))
         db_path = raw_db_file if raw_db_file.is_absolute() else Path(str(db_folder)) / raw_db_file
@@ -530,7 +531,7 @@ class RuntimeConfigValidator:
         path = Path(str(raw))
         if path.is_absolute():
             return path
-        return self.root_dir / path
+        return ServerPaths.from_environment(self.root_dir).resolve(path)
 
     @staticmethod
     def _get(data: dict[str, Any], path: str) -> Any:
