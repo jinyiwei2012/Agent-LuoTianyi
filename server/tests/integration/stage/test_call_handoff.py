@@ -371,30 +371,160 @@ async def test_wrong_request_or_source_does_not_retire_chat():
 
 
 @pytest.mark.asyncio
-async def test_termination_maintenance_failure_marks_ledger_failed_and_releases_ownership():
+async def test_termination_maintenance_failure_does_not_fail_safely_released_call():
     async def failed_realize(_plan, _context, _sink):
         return SimpleNamespace(
             status=d.ExecutionStatus.FAILED,
             error_code=d.ExecutionErrorCode.INTERNAL_ERROR,
         )
 
-    stage_manager, repository, _ = manager(agent=RecordingAgent(realize=failed_realize))
-    connection, stage = await connected(stage_manager)
-    await stage_manager.prepare_call_transition(connection, character_id="luotianyi", client_request_id="request-1")
+    stages, repository, _ = manager(agent=RecordingAgent(realize=failed_realize))
+    connection, chat = await connected(stages)
+    try:
+        call = await preparing_call(stages, chat, connection)
+        await call.start()
 
-    with pytest.raises(RuntimeError, match="initialization failed"):
-        await start_claim(
-            stage_manager,
-            user_id="user",
-            character_id="luotianyi",
-            source_interaction_id=stage.interaction_id,
-            client_request_id="request-1",
-        )
+        result = await chat.terminate(StageEndReason.SWITCH)
+        assert result.finalization_error == "interaction ending maintenance failed"
+        assert result.cleanup_error is None and result.resources_released
+        assert chat.context.closed and chat.state.value == "terminated"
+        assert call.state is CallState.RINGING
+        record = repository.find_by_request("request-1")
+        assert record.state is CallState.RINGING and record.end_reason is None
+        assert stages._lease_registry.current("user", "luotianyi").source is InteractionSource.CALL
+    finally:
+        await stages.close()
 
-    assert stage.context.closed is True
-    record = repository.find_by_request("request-1")
-    assert record.state is CallState.FAILED
-    assert record.end_reason is CallEndReason.SYSTEM_FAILURE
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("work_kind", ["foreground", "threshold"])
+async def test_switch_waits_owned_work_cleanup_before_failed_maintenance(work_kind):
+    from dataclasses import replace
+    from uuid import uuid4
+
+    from .test_chat_stage import ending_plan, plan, report
+
+    entered, cancelling, release = (asyncio.Event() for _ in range(3))
+    ending = []
+
+    async def handle(request, sink):
+        if isinstance(request.stimulus, d.InteractionEnding):
+            ending.append(True)
+            return await ending_plan(request, sink)
+        value = plan(request)
+        if work_kind == "threshold":
+            value = replace(
+                value,
+                actions=(
+                    d.CognitiveMaintenance(action_id=str(uuid4()), reason=d.MaintenanceReason.COMPACTION_THRESHOLD),
+                ),
+            )
+        await sink.emit(value)
+        return report(request, plans=(value.plan_id,))
+
+    async def realize(value, context, sink):
+        if isinstance(value.actions[0], d.CognitiveMaintenance) and (
+            value.actions[0].reason is d.MaintenanceReason.INTERACTION_ENDING
+        ):
+            return SimpleNamespace(status=d.ExecutionStatus.FAILED, error_code=d.ExecutionErrorCode.INTERNAL_ERROR)
+        try:
+            entered.set()
+            await asyncio.Event().wait()
+        finally:
+            assert context.cancellation.is_cancelled
+            cancelling.set()
+            await release.wait()
+
+    stages, repository, _ = manager(agent=RecordingAgent(handle, realize))
+    connection, chat = await connected(stages)
+    assert chat.stimulus_input_sink.submit(stimulus())
+    await asyncio.wait_for(entered.wait(), 1)
+    call = await preparing_call(stages, chat, connection)
+    try:
+        await asyncio.wait_for(cancelling.wait(), 1)
+        assert not ending and not chat.context.closed and call.state is CallState.PREPARING
+        assert stages._lease_registry.current("user", "luotianyi").source is InteractionSource.CALL_TRANSITION
+        with pytest.raises((RuntimeError, ValueError)):
+            await connected(stages)
+        release.set()
+        await call.start()
+        assert ending == [True] and chat.context.closed
+        assert repository.find_by_request("request-1").state is CallState.RINGING
+    finally:
+        release.set()
+        await stages.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("during", ["switch", "disconnect"])
+async def test_switch_keeps_unsafe_owner_when_cancel_cleanup_output_fails(monkeypatch, during):
+    from src.domain.stage import CancelDelivery
+    from src.domain.stage.lifecycle import StageShutdownFailed
+
+    from .test_chat_stage import ending_plan, plan, report
+
+    entered, cleanup_failed = asyncio.Event(), asyncio.Event()
+    ending = []
+
+    async def handle(request, sink):
+        if isinstance(request.stimulus, d.InteractionEnding):
+            ending.append(True)
+            return await ending_plan(request, sink)
+        value = plan(request)
+        await sink.emit(value)
+        return report(request, plans=(value.plan_id,))
+
+    async def realize(value, context, sink):
+        if isinstance(value.actions[0], d.CognitiveMaintenance):
+            return SimpleNamespace(status=d.ExecutionStatus.FAILED, error_code=d.ExecutionErrorCode.INTERNAL_ERROR)
+        entered.set()
+        await asyncio.Event().wait()
+
+    stages, repository, _ = manager(agent=RecordingAgent(handle, realize))
+    connection, chat = await connected(stages)
+    original_submit = stages._test_chat_adapter.output_sink.submit_output
+
+    def submit(output):
+        if isinstance(output, CancelDelivery):
+            cleanup_failed.set()
+            raise OSError("cancel delivery cleanup unavailable")
+        return original_submit(output)
+
+    monkeypatch.setattr(stages._test_chat_adapter.output_sink, "submit_output", submit)
+    assert chat.stimulus_input_sink.submit(stimulus())
+    await asyncio.wait_for(entered.wait(), 1)
+    if during == "disconnect":
+        try:
+            await stages._test_chat_adapter._close_connection(connection)
+            assert cleanup_failed.is_set() and chat.state.value == "offline" and not chat.context.closed
+            assert stages._lease_registry.current("user", "luotianyi").source is InteractionSource.CHAT
+            _, resumed = await connected(stages)
+            assert resumed is chat and chat.state.value == "online"
+        finally:
+            await stages.close()
+        return
+    call = await preparing_call(stages, chat, connection)
+    try:
+        await asyncio.wait_for(cleanup_failed.wait(), 1)
+        result = await chat.terminate(StageEndReason.SWITCH)
+        assert not result.resources_released and result.cleanup_error is not None
+        assert not chat.context.closed and not ending
+        assert chat.lifecycle_state.value == "terminating"
+        assert await chat.terminate(StageEndReason.SHUTDOWN) is result
+        with pytest.raises(RuntimeError, match="initialization failed"):
+            await call.start()
+        await call.terminate(StageEndReason.INITIALIZATION_FAILED)
+        assert repository.find_by_request("request-1").end_reason is CallEndReason.SYSTEM_FAILURE
+        assert stages._lease_registry.current("user", "luotianyi").source is InteractionSource.CALL_TRANSITION
+        with pytest.raises(RuntimeError, match="USER_INTERACTION_BUSY"):
+            await stages.begin_user_data_reset("user")
+        with pytest.raises((RuntimeError, ValueError)):
+            await connected(stages)
+        for _ in range(2):
+            with pytest.raises(StageShutdownFailed):
+                await stages.close()
+    finally:
+        await asyncio.gather(stages.close(), return_exceptions=True)
 
 
 @pytest.mark.asyncio
@@ -571,28 +701,52 @@ async def test_direct_ledger_failure_releases_transition_ownership():
     assert stage_manager._lease_registry.current("user", "luotianyi") is None
 
 
+async def _finish_repository_claim_test(stage_manager, release, *tasks):
+    release.set()
+    owned = {task for task in tasks if task is not None}
+    for task in owned:
+        if not task.done():
+            task.cancel()
+    done, pending = await asyncio.wait(owned, timeout=1)
+    for task in done:
+        if not task.cancelled():
+            task.exception()
+    closing = asyncio.create_task(stage_manager.close(), name="repository-test-close")
+    closed, closing_pending = await asyncio.wait({closing}, timeout=1)
+    if closing_pending:
+        closing.cancel()
+        await asyncio.wait({closing}, timeout=0.1)
+    if closed:
+        closing.result()
+    assert not pending and not closing_pending, "repository claim cleanup did not finish within watchdogs"
+
+
 @pytest.mark.asyncio
 async def test_blocking_repository_runs_off_loop_and_late_create_is_failed_after_deadline():
     started = threading.Event()
     release = threading.Event()
+    created = []
 
     class BlockingRepository(InMemoryCallSessionRepository):
         def create_if_absent(self, record):
             started.set()
             assert release.wait(5)
-            return super().create_if_absent(record)
+            persisted = super().create_if_absent(record)
+            created.append(persisted)
+            return persisted
 
     stage_manager, repository, _ = manager(
         repository=BlockingRepository(),
         config={"offline_timeout": 60.0, "call_setup_timeout": 0.02},
     )
+    clock = [100.0]
+    stage_manager._monotonic = lambda: clock[0]
     ticks = 0
 
     async def heartbeat():
         nonlocal ticks
-        while not started.is_set():
-            await asyncio.sleep(0)
         for _ in range(3):
+            assert started.is_set() and not release.is_set() and not start.done()
             ticks += 1
             await asyncio.sleep(0)
 
@@ -604,17 +758,70 @@ async def test_blocking_repository_runs_off_loop_and_late_create_is_failed_after
             client_request_id="request-direct",
         )
     )
-    pulse = asyncio.create_task(heartbeat())
-    await asyncio.to_thread(started.wait, 1)
-    await pulse
-    assert ticks == 3
-    time.sleep(0.03)
-    release.set()
-    with pytest.raises(TimeoutError, match="timed out"):
-        await start
+    pulse = None
+    entered = asyncio.create_task(asyncio.to_thread(started.wait, 1))
+    try:
+        done, _ = await asyncio.wait({entered}, timeout=2)
+        assert entered in done and entered.result(), "repository create was not entered"
+        pulse = asyncio.create_task(heartbeat())
+        done, _ = await asyncio.wait({pulse}, timeout=1)
+        assert pulse in done, "heartbeat did not respond while the repository was blocked"
+        await pulse
+        assert ticks == 3 and not start.done() and not release.is_set()
+        clock[0] = 100.03
+        release.set()
+        done, _ = await asyncio.wait({start}, timeout=1)
+        assert start in done, "late repository creation did not finish"
+        with pytest.raises(TimeoutError, match="timed out"):
+            start.result()
 
-    assert repository.find_by_request("request-direct").state is CallState.FAILED
-    assert stage_manager._lease_registry.current("user", "luotianyi") is None
+        assert len(created) == 1 and created[0].state is CallState.PREPARING
+        persisted = repository.find_by_request("request-direct")
+        assert persisted.state is CallState.FAILED and persisted.end_reason is CallEndReason.SETUP_TIMEOUT
+        assert stage_manager._lease_registry.current("user", "luotianyi") is None
+    finally:
+        await _finish_repository_claim_test(stage_manager, release, entered, pulse, start)
+
+
+@pytest.mark.asyncio
+async def test_repository_lookup_timeout_before_create_finishes_without_waiting_for_create():
+    release = threading.Event()
+    read_finished = threading.Event()
+    create_calls = []
+
+    class SlowLookupRepository(InMemoryCallSessionRepository):
+        def find_by_request(self, request_id):
+            original = super().find_by_request(request_id)
+            assert original is None
+            release.wait(0.06)
+            read_finished.set()
+            return original
+
+        def create_if_absent(self, record):
+            create_calls.append(record)
+            return super().create_if_absent(record)
+
+    stage_manager, _, _ = manager(
+        repository=SlowLookupRepository(),
+        config={"offline_timeout": 60.0, "call_setup_timeout": 0.02},
+    )
+    start = asyncio.create_task(
+        stage_manager._claim_call(
+            user_id="user",
+            character_id="luotianyi",
+            source_interaction_id=None,
+            client_request_id="request-direct",
+        )
+    )
+    try:
+        done, _ = await asyncio.wait({start}, timeout=1)
+        assert start in done, "preclaim lookup timeout did not finish"
+        with pytest.raises(TimeoutError, match="timed out"):
+            start.result()
+        assert read_finished.is_set() and create_calls == []
+        assert stage_manager._lease_registry.current("user", "luotianyi") is None
+    finally:
+        await _finish_repository_claim_test(stage_manager, release, start)
 
 
 @pytest.mark.asyncio

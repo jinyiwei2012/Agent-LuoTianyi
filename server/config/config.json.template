@@ -15,6 +15,7 @@
         }
     },
     "stage_manager": {
+        "call_setup_timeout": 10.0,
         "stage": {
             "termination_timeout": 90
         }
@@ -223,6 +224,7 @@
                 }
             },
             "speaking": {
+                "enabled": true,
                 "characters": {
                     "luotianyi": {
                         "character_name": "luotianyi",
@@ -439,6 +441,7 @@
             }
         },
         "vector_store": {
+            "enabled": true,
             "store_type": "chroma",
             "embedding_model": {
                 "api_type": "openai",
@@ -452,6 +455,7 @@
     },
     "world": {
         "dynamic_interaction": {
+            "enabled": true,
             "clock_config": {
                 "type": "interval",
                 "params": {
@@ -461,6 +465,7 @@
             }
         },
         "citywalk": {
+            "enabled": true,
             "clock_config": {
                 "type": "daily",
                 "params": {
@@ -564,6 +569,7 @@
             }
         },
         "song_knowledge": {
+            "enabled": true,
             "clock_config": {
                 "type": "daily",
                 "params": {
@@ -632,6 +638,7 @@
             }
         },
         "bili_dynamic_fetcher": {
+            "enabled": true,
             "clock_config": {
                 "type": "interval",
                 "params": {
@@ -663,6 +670,7 @@
             }
         },
         "proactive_topic_check": {
+            "enabled": true,
             "clock_config": {
                 "type": "interval",
                 "params": {
@@ -672,6 +680,7 @@
             }
         },
         "diary": {
+            "enabled": true,
             "clock_config": {
                 "type": "daily",
                 "params": {
@@ -681,6 +690,7 @@
             }
         },
         "expired_event_cleanup": {
+            "enabled": true,
             "clock_config": {
                 "type": "daily",
                 "params": {

@@ -2,19 +2,19 @@
   "schema_version": 1,
   "files": [
     {
-      "path": "res/admin_ui/admin_static/assets/index-DpEdFrlb.js",
-      "size": 243327,
-      "sha256": "f6bc0479048fe0348f19be4ac9d65d25879eacf70ff45fdabbd7dbb6d62619fc"
-    },
-    {
       "path": "res/admin_ui/admin_static/assets/index-BMqOEGMF.css",
       "size": 15119,
       "sha256": "0fad411ffff2dfe448a6b3b7d70e21e90a213ff5801c435d672419df6a2f3c16"
     },
     {
+      "path": "res/admin_ui/admin_static/assets/index-D_JwhSXV.js",
+      "size": 245867,
+      "sha256": "17cdfcd66ce267e1278c0dac90556ddf80a24933455942ec5d80ed93a90117a3"
+    },
+    {
       "path": "res/admin_ui/admin_static/index.html",
-      "size": 423,
-      "sha256": "6b1354d00b9d17be6ef585aec6f871bd031b6c65909d32a154b1a5c967b4856f"
+      "size": 435,
+      "sha256": "853c4c0f51a9501eebe50ad0d961a98c18fb634dc33b6d74cd400a538f7f12b2"
     },
     {
       "path": "res/agent/persona/llm_tones_mapping.json",
