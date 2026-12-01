@@ -2,7 +2,7 @@
 
 使用以下模板撰写文档以保证人类可读性：
 - 创建SPEC文档时，使用[spec文档模板](docs/模板/spec文档模板.md)撰写。
-- 提交PR时，使用[pr描述模板](docs\模板\pr描述模板.md)撰写PR描述，确保PR的目的、改动内容、改动范围、关键调用链和验证方法清晰可读。
+- 提交PR时，使用[pr描述模板](docs/模板/pr描述模板.md)撰写PR描述，确保PR的目的、改动内容、改动范围、关键调用链和验证方法清晰可读。
 - AI 审查或复审 PR 时，必须读取并执行仓库内的 [PR 审查技能](docs/模板/skills/pr-review-report/SKILL.md)。它是 AI 执行项目 PR 审查的唯一流程标准，并要求按 [PR 审查结论模板](docs/模板/pr审查结论模板.md)撰写报告。
 
 ## 仓库架构
@@ -21,7 +21,7 @@
 
 运行时消息链：客户端 → `web.websocket` → `adapter.websocket` → `ChatStage` → `Agent.handle_stimulus` → 计划队列 → `Agent.realize_action_plan` → 输出 sink → `adapter.websocket` → 客户端。
 
-改动代码前先读 [《代码地图》](docs/代码地图.md)（模块职责、边界、关键设计理由与测试入口）；领域术语见 [CONTEXT.md](CONTEXT.md)；路线图见 [docs/TODO.md](docs/TODO.md)；当前实现类文档见 [server/docs/dev/](server/docs/dev/)。
+改动代码前先读 [《代码地图》](docs/代码地图.md)（模块职责、边界、关键设计理由与测试入口）；领域术语见 [CONTEXT.md](CONTEXT.md)；路线图见 [docs/TODO.md](docs/TODO.md)；进行中的功能文档见[开发进程文档](docs/开发进程文档/README.md)，历史 SPEC 与决策记录见[归档目录](docs/归档/README.md)。
 
 ## 提交前本地 CI 闸门（强制）
 
@@ -31,17 +31,10 @@
 - 按改动范围执行：`--jobs auto` 会以 `upstream/dev` 的合并基点为基线选择作业；也可显式指定，如 `--jobs desktop-tests`。
 - 作业与 CI 一一对应：`changes`（改动范围与文档引用）、`server-lint`、`server-tests`、`desktop-tests`、`cli-tests`、`app-checks`、`admin-build`。
 - 本机前置条件：Python 3.10；`pip install -e server[dev] httpx`；`ruff 0.14.10` 与 `black 26.5.1`；Node 22（先 `npm ci`）；`ffmpeg`；`lychee 0.24.2`（已安装于 `%USERPROFILE%\.local\bin`，脚本会自动发现；缺失或版本不符时，纯文档改动的链接检查按“未验证”处理）。
+- `scripts/local_ci.py` 目前只跟随本地分支，尚未合入 `upstream/dev`；从纯上游新建分支时需要从本地分支复制该脚本，或先把本地脚本提交带入。
+- 本机 `gsv-tts-lite` 必须对齐 CI 的 `0.4.7`（`pip install --no-deps gsv-tts-lite==0.4.7 py3langid==0.4.0`）；0.3.9 会让 `test_production_recovery` 因缺少 `LangSegment._lang_classify_full` 假失败。
+- Windows 已知限制：`server-tests` 无法收集 `tests/integration/deployment/test_resource_layout.py`（迁移脚本 `import fcntl`），依赖 `pwd` 或 Linux 启动器／systemd 的部署用例也会失败；必须先与纯 `upstream/dev` 同基线对照，确认属既有平台差异后，只把可执行范围的通过记为证据，并在 PR 中写明排除项与未验证项。
 - 版本必须对齐 CI：Python、ruff、black、Node 版本与 CI 不一致时，本地通过不能等同于 CI 通过，须按 CI 版本复跑或在 PR 中注明差异。
 - 本机缺少 `lychee` 时，纯文档改动的 Markdown 链接检查无法复刻，必须在 PR 中写“未在本地验证”，不得写成通过。
 - 平台差异（Windows 对比 CI 的 `ubuntu-24.04`）导致的失败不得忽略：先在本地定位，确认属于环境差异才可放行，并在 PR 的验证一节写明。
 - 本地全绿只是前置拦截，仍须等待远端 CI 的真实结果，不能用本地结果替代远端证据。
-
-## 仓库现状
-
-> 2026-11-06 快照；易过期的细节以分支、Issue、PR 为准，引用前先复核，不要当作长期事实。
-
-- **分支位置**：`dev` 为 `54236431`，与 `upstream/dev` 一致；`master` 为 `3368f3e5`（2026-10-07 合并 `v0.5.0`）。`dev` 领先 `master` 52 个提交，`master` 另有 10 个提交未回流 `dev`。进入 `dev` 不等于进入 `master` 或发布。
-- **F1 用户语音消息：已完成并发布**。该功能经 [PR #244](https://github.com/SheepLiu712/Agent-LuoTianyi/pull/244) 集成至 `dev`，随后合入 `master` 并打 `v0.5.0` 标签；[Release v0.5.0](https://github.com/SheepLiu712/Agent-LuoTianyi/releases/tag/v0.5.0) 已于 2026-10-16 发布。历史验收证据见 [用户语音消息验收](server/docs/dev/用户语音消息验收.md)，其中的测试数字与用户确认均为当时证据，不代表当前 `dev` 的全量回归。
-- **F2 实时语音通话：主体已集成 `dev`，未进入 `master`、未发布**。[PR #361](https://github.com/SheepLiu712/Agent-LuoTianyi/pull/361) 于 2026-10-21 从其特性分支 squash 合入（`7d19a9aa`），原特性提交不是 `dev` 的祖先属正常现象。[Issue #362](https://github.com/SheepLiu712/Agent-LuoTianyi/issues/362) 已于 2026-11-05 按 completed 关闭，关闭说明为「语音通话功能基本可以验收」，同时明确三项不在验收范围：延时以客户端 ACK 近似客户端播放、异常场景待生产事故再处理、客户端回声抑制与降噪不验收。引用时须保留这些边界，不得简写为「全部验收通过」。
-- **文档布局**：`docs/开发进程文档/` 已在本仓库主线退休（整目录删除），其中已完成的 spec 与实现计划只能从历史提交或旧分支取阅，不要在新工作中继续引用该路径。现行实现类文档位于 `server/docs/dev/`，如 `用户语音消息验收.md`、`call-capability-api.md`、`aliyun-realtime-speech.md`、`认知维护迁移与验收.md`。
-- **开放问题分布**：[#391](https://github.com/SheepLiu712/Agent-LuoTianyi/issues/391) 为 CI 基线（时区依赖用例与 flaky 用例）；[#370](https://github.com/SheepLiu712/Agent-LuoTianyi/issues/370)–[#377](https://github.com/SheepLiu712/Agent-LuoTianyi/issues/377) 为桌面端与通话的 P1/P2 审查项；[#364](https://github.com/SheepLiu712/Agent-LuoTianyi/issues/364) 登录窗口 Esc 退出；[#360](https://github.com/SheepLiu712/Agent-LuoTianyi/issues/360) 统一聊天与通话嘴型驱动；[#386](https://github.com/SheepLiu712/Agent-LuoTianyi/issues/386)/[#387](https://github.com/SheepLiu712/Agent-LuoTianyi/issues/387) 为响铃与头像增强；[#315](https://github.com/SheepLiu712/Agent-LuoTianyi/issues/315)/[#316](https://github.com/SheepLiu712/Agent-LuoTianyi/issues/316) 为 App 录音生命周期与权限判断。
