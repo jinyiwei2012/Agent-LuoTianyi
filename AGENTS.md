@@ -46,8 +46,8 @@
 
 > 2026-12-01 快照；易过期的细节以分支、Issue、PR 为准，引用前先复核，不要当作长期事实。
 
-- **分支位置**：上游 `upstream/dev` 为 `4bf1897a`（2026-12-01）；`upstream/master` 为 `3368f3e5`（2026-10-07 合并 `v0.5.0`）。上游 `dev` 领先 `master` 268 个提交，`master` 另有 10 个提交未回流 `dev`；本机 `dev` 在合并上游后另含 10 个本地提交（本地 CI 闸门、文档快照与合并记录）。进入 `dev` 不等于进入 `master` 或发布。
-- **本地克隆**：2026-12-01 已把本机 `dev` 合并到 `upstream/dev@4bf1897a`，并把 `master` 快进到 `upstream/master`；`dev` 上仅有 `.gitignore`、`AGENTS.md`、`docs/TODO.md`、`scripts/local_ci.py` 与上游不同。fork 的 `origin/dev` 仍停在 `a6b29223`（2026-11-06），`origin/master` 为 `3368f3e5`；本地领先远端属预期，推送前需另行确认。
+- **分支位置**：上游 `upstream/dev` 为 `4bf1897a`（2026-12-01）；`upstream/master` 为 `3368f3e5`（2026-10-07 合并 `v0.5.0`）。上游 `dev` 领先 `master` 268 个提交，`master` 另有 10 个提交未回流 `dev`；本机 `dev` 在合并上游后另含 11 个本地提交（本地 CI 闸门、文档快照与合并记录）。进入 `dev` 不等于进入 `master` 或发布。
+- **本地克隆**：2026-12-01 已把本机 `dev` 合并到 `upstream/dev@4bf1897a`，并把 `master` 快进到 `upstream/master`；`dev` 上仅有 `.gitignore`、`AGENTS.md`、`docs/TODO.md`、`scripts/local_ci.py` 与上游不同。fork 的 `origin/dev` 已随本次同步推送更新（2026-12-01），`origin/master` 为 `3368f3e5`；此后本地领先远端时，推送前需另行确认。
 - **F1 用户语音消息：已完成并发布**。该功能经 [PR #244](https://github.com/SheepLiu712/Agent-LuoTianyi/pull/244) 集成至 `dev`，随后合入 `master` 并打 `v0.5.0` 标签；[Release v0.5.0](https://github.com/SheepLiu712/Agent-LuoTianyi/releases/tag/v0.5.0) 已于 2026-10-16 发布。历史验收文档 `用户语音消息验收.md` 已不在当前主线（原 `server/docs/dev/`），只能从历史提交或旧分支取阅；其中的测试数字与用户确认均为当时证据，不代表当前 `dev` 的全量回归。
 - **F2 实时语音通话：主体已集成 `dev`，未进入 `master`、未发布**。[PR #361](https://github.com/SheepLiu712/Agent-LuoTianyi/pull/361) 于 2026-10-21 从其特性分支 squash 合入（`7d19a9aa`），原特性提交不是 `dev` 的祖先属正常现象。[Issue #362](https://github.com/SheepLiu712/Agent-LuoTianyi/issues/362) 已于 2026-11-05 按 completed 关闭，关闭说明为「语音通话功能基本可以验收」，同时明确三项不在验收范围：延时以客户端 ACK 近似客户端播放、异常场景待生产事故再处理、客户端回声抑制与降噪不验收。引用时须保留这些边界，不得简写为「全部验收通过」。
 - **数据迁移与头像**：[PR #455](https://github.com/SheepLiu712/Agent-LuoTianyi/pull/455)（聊天与记忆导入导出，Issue #453）于 2026-11-28 合入 `dev`；[PR #470](https://github.com/SheepLiu712/Agent-LuoTianyi/pull/470)（本人头像裁剪与双端同步，Issue #465）已合入。对应 Issue 均 completed 关闭。
